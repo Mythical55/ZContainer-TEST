@@ -1,99 +1,107 @@
-name: Build zContainer from ZIP
+name: Build NOXERRA IPA
 
 on:
   workflow_dispatch:
   push:
-    paths:
-      - 'LiveContainer-zcontainer-App-Library.zip'
-      - '.github/workflows/build.yml'
+    branches:
+      - main
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-26
-    timeout-minutes: 45
+    name: Build NOXERRA V15
+    runs-on: macos-latest
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout upload repository
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          persist-credentials: false
 
-      - name: Extract and inspect source
-        id: source
+      - name: Extract NOXERRA source
+        shell: bash
         run: |
           set -euo pipefail
-          unzip -tq LiveContainer-zcontainer-App-Library.zip
-          unzip -q LiveContainer-zcontainer-App-Library.zip
-          cd LiveContainer-zcontainer
-          test -f LiveContainer.xcodeproj/project.pbxproj
-          if bash Scripts/zc/zip-preflight.sh; then
-            echo 'needs_dependencies=false' >> "$GITHUB_OUTPUT"
-          else
-            echo 'needs_dependencies=true' >> "$GITHUB_OUTPUT"
+          shopt -s nullglob
+          archives=(NOXERRA*.zip)
+
+          if (( ${#archives[@]} != 1 )); then
+            echo "ERROR: Keep exactly one NOXERRA ZIP in the repository."
+            exit 1
           fi
 
-      - name: Retrieve exact original dependency revisions
-        if: steps.source.outputs.needs_dependencies == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: getzeusapp/LiveContainer
-          ref: d166a95d4f2fe1af9f6aa8b8055ffdc4bfd9bfb0
-          path: dependency-source
-          submodules: recursive
-          token: ${{ secrets.ZCONTAINER_SOURCE_TOKEN || github.token }}
-          persist-credentials: false
+          source_dir="$RUNNER_TEMP/noxerra-src"
+          mkdir -p "$source_dir"
 
-      - name: Copy dependencies and validate
-        run: |
-          set -euo pipefail
-          if [ -d dependency-source ]; then
-            for dep in OpenSSL litehook fishhook; do
-              if [ -d "dependency-source/$dep" ]; then
-                mkdir -p "LiveContainer-zcontainer/$dep"
-                rsync -a --exclude='.git' "dependency-source/$dep/" "LiveContainer-zcontainer/$dep/"
-              fi
-            done
+          unzip -tq "${archives[0]}"
+          unzip -q "${archives[0]}" -d "$source_dir"
+
+          project_file="$(find "$source_dir" -type f \
+            -path '*/Erosion.xcodeproj/project.pbxproj' -print -quit)"
+
+          if [[ -z "$project_file" ]]; then
+            echo "ERROR: Xcode project not found."
+            exit 1
           fi
-          cd LiveContainer-zcontainer
-          bash Scripts/zc/zip-preflight.sh
 
-      - name: Select Xcode 26.2
+          app_dir="$(dirname "$(dirname "$project_file")")"
+          echo "APPDIR=$app_dir" >> "$GITHUB_ENV"
+
+      - name: Show Xcode version
         run: |
-          sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
           xcodebuild -version
+          xcodebuild -showsdks
 
-      - name: Build unsigned archive
-        working-directory: LiveContainer-zcontainer
+      - name: Build NOXERRA
+        shell: bash
         run: |
-          set -o pipefail
-          xcodebuild archive \
-            -project LiveContainer.xcodeproj \
-            -scheme LiveContainer \
+          set -euo pipefail
+
+          xcodebuild \
+            -project "$APPDIR/Erosion.xcodeproj" \
+            -scheme Erosion \
             -configuration Release \
             -destination 'generic/platform=iOS' \
-            -archivePath "$RUNNER_TEMP/zContainer.xcarchive" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            clean build \
+            2>&1 | tee "$GITHUB_WORKSPACE/NOXERRA-build.log"
 
       - name: Package IPA
-        working-directory: LiveContainer-zcontainer
+        shell: bash
         run: |
-          archive_path="$RUNNER_TEMP/zContainer" scheme=zContainer bash .github/build_github.sh
+          set -euo pipefail
+
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Erosion.app"
+
+          if [[ ! -d "$app" ]]; then
+            echo "ERROR: Compiled application not found."
+            exit 1
+          fi
+
+          package="$RUNNER_TEMP/NOXERRA-package"
+          mkdir -p "$package/Payload"
+
+          ditto "$app" "$package/Payload/Erosion.app"
+
+          cd "$package"
+          zip -qry "$GITHUB_WORKSPACE/NOXERRA-V15-Obsidian.ipa" Payload
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: zContainer
-          path: LiveContainer-zcontainer/zContainer.ipa
+          name: NOXERRA-V15-Obsidian
+          path: NOXERRA-V15-Obsidian.ipa
           if-no-files-found: error
+          retention-days: 30
 
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
-          path: build.log
-          if-no-files-found: ignore
+          name: NOXERRA-Build-Logs
+          path: NOXERRA-build.log
+          if-no-files-found: warn
