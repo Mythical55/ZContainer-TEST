@@ -2,51 +2,57 @@ name: Build NOXERRA IPA
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
+    inputs:
+      runner:
+        description: macOS build runner
+        type: choice
+        required: true
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - macos-26
+          - macos-15-intel
+          - macos-15
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build NOXERRA V15
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Extract NOXERRA source
+      - name: Extract source
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          archives=(NOXERRA*.zip)
 
-          if (( ${#archives[@]} != 1 )); then
-            echo "ERROR: Keep exactly one NOXERRA ZIP in the repository."
-            exit 1
-          fi
+          source="NOXERRA-V15-Obsidian-Decoherence.zip"
+          audio="Decoherence-Audio.zip"
 
-          source_dir="$RUNNER_TEMP/noxerra-src"
-          mkdir -p "$source_dir"
+          for archive in "$source" "$audio"; do
+            test -f "$archive" || { echo "Missing archive: $archive"; exit 1; }
+            unzip -tq "$archive"
+          done
 
-          unzip -tq "${archives[0]}"
-          unzip -q "${archives[0]}" -d "$source_dir"
+          src="$RUNNER_TEMP/noxerra-src"
+          mkdir -p "$src"
 
-          project_file="$(find "$source_dir" -type f \
-            -path '*/Erosion.xcodeproj/project.pbxproj' -print -quit)"
+          unzip -q "$source" -d "$src"
+          unzip -q "$audio" -d "$src"
 
-          if [[ -z "$project_file" ]]; then
-            echo "ERROR: Xcode project not found."
-            exit 1
-          fi
+          test -s "$src/Erosion-CN-1.0.6/Erosion/Assets.xcassets/NoxAmbientDecoherence.dataset/Decoherence.m4a"
 
-          app_dir="$(dirname "$(dirname "$project_file")")"
-          echo "APPDIR=$app_dir" >> "$GITHUB_ENV"
+          project="$(find "$src" -type f -path '*/Erosion.xcodeproj/project.pbxproj' -print -quit)"
+
+          test -n "$project" || { echo 'Xcode project missing'; exit 1; }
+
+          echo "APPDIR=$(dirname "$(dirname "$project")")" >> "$GITHUB_ENV"
 
       - name: Show Xcode version
         run: |
@@ -67,8 +73,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY='' \
-            clean build \
-            2>&1 | tee "$GITHUB_WORKSPACE/NOXERRA-build.log"
+            build 2>&1 | tee "$GITHUB_WORKSPACE/NOXERRA-build.log"
 
       - name: Package IPA
         shell: bash
@@ -77,10 +82,7 @@ jobs:
 
           app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Erosion.app"
 
-          if [[ ! -d "$app" ]]; then
-            echo "ERROR: Compiled application not found."
-            exit 1
-          fi
+          test -d "$app" || { echo 'Built application not found'; exit 1; }
 
           package="$RUNNER_TEMP/NOXERRA-package"
           mkdir -p "$package/Payload"
@@ -96,7 +98,6 @@ jobs:
           name: NOXERRA-V15-Obsidian
           path: NOXERRA-V15-Obsidian.ipa
           if-no-files-found: error
-          retention-days: 30
 
       - name: Upload build log
         if: always()
@@ -104,4 +105,4 @@ jobs:
         with:
           name: NOXERRA-Build-Logs
           path: NOXERRA-build.log
-          if-no-files-found: warn
+          if-no-files-found: ignore
