@@ -56,8 +56,6 @@ jobs:
             -project LiveContainer.xcodeproj \
             -scheme LiveContainer \
             -configuration Release \
-            -sdk iphoneos \
-            -arch arm64 \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/zContainer.xcarchive" \
             CODE_SIGN_IDENTITY="" \
@@ -82,6 +80,13 @@ jobs:
           name: zContainer-AppLibrary-Widgets
           path: zContainer.ipa
           if-no-files-found: error
+
+      - name: Show compiler errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            grep -nE 'error:|fatal error:|BUILD FAILED|ARCHIVE FAILED' build.log | tail -100 || true
+          fi
 
       - name: Upload build logs
         if: always()
