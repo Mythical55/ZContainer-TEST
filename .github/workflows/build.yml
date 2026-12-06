@@ -3,29 +3,26 @@ name: Build zContainer IPA
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build zContainer
     runs-on: macos-latest
     timeout-minutes: 60
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Xcode
-        uses: maxim-lobanov/setup-xcode@v1
+      - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '26.2'
 
       - name: Extract source
         run: |
+          set -euo pipefail
           unzip -tq LiveContainer-zcontainer.zip
           unzip -oq LiveContainer-zcontainer.zip
           test -f LiveContainer-zcontainer/LiveContainer.xcodeproj/project.pbxproj
@@ -45,18 +42,18 @@ jobs:
             git clone --recursive https://github.com/LiveContainer/fishhook.git fishhook
           fi
 
-      - name: Download and verify OpenSSL
+      - name: Verify OpenSSL and update trusted publisher
         working-directory: LiveContainer-zcontainer
         run: |
           set -euo pipefail
 
-          VERSION="3.6.5000"
-          SHA="f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea"
+          VERSION=3.6.5000
+          SHA=f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea
 
           rm -rf OpenSSL
           mkdir -p OpenSSL/Frameworks
 
-          curl --fail --location --retry 3 \
+          curl -fL --retry 3 \
             "https://github.com/krzyzanowskim/OpenSSL/releases/download/${VERSION}/OpenSSL.xcframework.zip" \
             -o "$RUNNER_TEMP/OpenSSL.zip"
 
@@ -66,7 +63,7 @@ jobs:
             "$RUNNER_TEMP/OpenSSL.zip" \
             OpenSSL/Frameworks
 
-          FRAMEWORK="OpenSSL/Frameworks/OpenSSL.xcframework"
+          FRAMEWORK=OpenSSL/Frameworks/OpenSSL.xcframework
 
           test -f "$FRAMEWORK/Info.plist"
 
@@ -74,12 +71,40 @@ jobs:
 
           codesign -dv --verbose=4 "$FRAMEWORK" 2>&1 | tee "$RUNNER_TEMP/openssl-signature.txt"
 
-          grep -Fx "TeamIdentifier=67RAULRX93" "$RUNNER_TEMP/openssl-signature.txt"
+          grep -Fx 'TeamIdentifier=C88F57F4TJ' "$RUNNER_TEMP/openssl-signature.txt"
+
+          grep -Fx 'Authority=Apple Distribution: Goodnotes Limited (C88F57F4TJ)' "$RUNNER_TEMP/openssl-signature.txt"
+
+          curl -fL --retry 3 \
+            "https://raw.githubusercontent.com/krzyzanowskim/OpenSSL/${VERSION}/LICENSE.txt" \
+            -o OpenSSL/LICENSE.txt
+
+          test -s OpenSSL/LICENSE.txt
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path('LiveContainer.xcodeproj/project.pbxproj')
+
+          old = 'expectedSignature = "AppleDeveloperProgram:67RAULRX93:Marcin Krzyzanowski";'
+          new = 'expectedSignature = "AppleDeveloperProgram:C88F57F4TJ:Goodnotes Limited";'
+
+          s = p.read_text()
+
+          if s.count(old) == 1 and new not in s:
+              p.write_text(s.replace(old, new))
+          elif s.count(new) != 1 or old in s:
+              raise SystemExit('Unexpected OpenSSL signature pin; inspect project')
+
+          print('OpenSSL signature pin verified and updated')
+          PY
+
+          plutil -lint LiveContainer.xcodeproj/project.pbxproj
 
       - name: Build zContainer
         working-directory: LiveContainer-zcontainer
         run: |
-          set -o pipefail
+          set -euo pipefail
 
           xcodebuild archive \
             -project LiveContainer.xcodeproj \
@@ -96,11 +121,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p Payload
-
           APP="$RUNNER_TEMP/zContainer.xcarchive/Products/Applications/LiveContainer.app"
 
           test -d "$APP"
+
+          mkdir -p Payload
 
           ditto "$APP" Payload/LiveContainer.app
 
@@ -128,5 +153,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zContainer-Build-Logs
-          path: build.log
+          path: |
+            build.log
+            ${{ runner.temp }}/openssl-signature.txt
           if-no-files-found: ignore
