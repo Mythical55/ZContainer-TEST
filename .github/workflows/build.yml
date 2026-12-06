@@ -1,3 +1,125 @@
+name: Build zContainer IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.2'
+
+      - name: Extract source
+        run: |
+          set -euo pipefail
+
+          unzip -tq LiveContainer-zcontainer.zip
+          unzip -oq LiveContainer-zcontainer.zip
+
+          test -f LiveContainer-zcontainer/LiveContainer.xcodeproj/project.pbxproj
+
+      - name: Install dependencies
+        working-directory: LiveContainer-zcontainer
+        run: |
+          set -euo pipefail
+
+          if [ ! -f litehook/src/litehook.c ]; then
+            rm -rf litehook
+            git clone --recursive https://github.com/LiveContainer/litehook.git litehook
+          fi
+
+          if [ ! -f fishhook/fishhook.c ]; then
+            rm -rf fishhook
+            git clone --recursive https://github.com/LiveContainer/fishhook.git fishhook
+          fi
+
+      - name: Download and verify OpenSSL
+        working-directory: LiveContainer-zcontainer
+        run: |
+          set -euo pipefail
+
+          VERSION="3.6.5000"
+          SHA="f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea"
+
+          rm -rf OpenSSL
+          mkdir -p OpenSSL/Frameworks
+
+          curl --fail --location --retry 3 \
+            "https://github.com/krzyzanowskim/OpenSSL/releases/download/${VERSION}/OpenSSL.xcframework.zip" \
+            -o "$RUNNER_TEMP/OpenSSL.zip"
+
+          echo "$SHA  $RUNNER_TEMP/OpenSSL.zip" | shasum -a 256 -c -
+
+          ditto -x -k \
+            "$RUNNER_TEMP/OpenSSL.zip" \
+            OpenSSL/Frameworks
+
+          FRAMEWORK="OpenSSL/Frameworks/OpenSSL.xcframework"
+
+          test -f "$FRAMEWORK/Info.plist"
+
+          codesign --verify --deep --strict --verbose=2 "$FRAMEWORK"
+
+          codesign -dv --verbose=4 "$FRAMEWORK" \
+            2>&1 | tee "$RUNNER_TEMP/openssl-signature.txt"
+
+          grep -Fx "TeamIdentifier=C88F57F4TJ" \
+            "$RUNNER_TEMP/openssl-signature.txt"
+
+          grep -Fx "Authority=Apple Distribution: Goodnotes Limited (C88F57F4TJ)" \
+            "$RUNNER_TEMP/openssl-signature.txt"
+
+          curl --fail --location --retry 3 \
+            "https://raw.githubusercontent.com/krzyzanowskim/OpenSSL/${VERSION}/LICENSE.txt" \
+            -o OpenSSL/LICENSE.txt
+
+          test -s OpenSSL/LICENSE.txt
+
+      - name: Fix Xcode project configuration
+        working-directory: LiveContainer-zcontainer
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("LiveContainer.xcodeproj/project.pbxproj")
+          source = path.read_text()
+
+          old_signature = 'expectedSignature = "AppleDeveloperProgram:67RAULRX93:Marcin Krzyzanowski";'
+          new_signature = 'expectedSignature = "AppleDeveloperProgram:C88F57F4TJ:Goodnotes Limited";'
+
+          if source.count(old_signature) == 1 and new_signature not in source:
+              source = source.replace(old_signature, new_signature, 1)
+          elif source.count(new_signature) != 1 or old_signature in source:
+              raise SystemExit("Unexpected OpenSSL signature configuration")
+
+          source = source.replace(
+              "DEVELOPMENT_ASSET_PATHS = OpenSSL/Frameworks/iphoneos/OpenSSL.framework;",
+              'DEVELOPMENT_ASSET_PATHS = "";'
+          )
+
+          path.write_text(source)
+
+          print("Xcode project configuration patched")
+          PY
+
+          plutil -lint LiveContainer.xcodeproj/project.pbxproj
+
       - name: Fix Swift compiler compatibility
         working-directory: LiveContainer-zcontainer
         run: |
@@ -21,8 +143,8 @@
               ],
               "Widgets/HomeWidgetResize.swift": [
                   (
-                      "import CoreGraphics",
-                      "import CoreGraphics\nimport Darwin"
+                      "import CoreGraphics\n",
+                      "import CoreGraphics\nimport Darwin\n"
                   ),
                   (
                       "let angle = atan(dy / dx)",
@@ -40,12 +162,81 @@
               source = path.read_text()
 
               for old, new in replacements:
-                  assert source.count(old) == 1, (
-                      f"Unexpected source in {filename}: {old}"
-                  )
+                  if source.count(old) != 1:
+                      raise SystemExit(
+                          f"Unexpected source in {filename}: {old}"
+                      )
+
                   source = source.replace(old, new, 1)
 
               path.write_text(source)
+
               print(f"Successfully patched: {filename}")
 
           PY
+
+          xcrun swiftc -frontend -parse \
+            LiveContainerSwiftUI/Home/Style/HomeMetrics.swift
+
+          xcrun swiftc -frontend -parse \
+            LiveContainerSwiftUI/Home/Widgets/HomeWidgetResize.swift
+
+      - name: Build zContainer
+        working-directory: LiveContainer-zcontainer
+        run: |
+          set -euo pipefail
+
+          xcodebuild archive \
+            -project LiveContainer.xcodeproj \
+            -scheme LiveContainer \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/zContainer.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Create IPA
+        run: |
+          set -euo pipefail
+
+          APP="$RUNNER_TEMP/zContainer.xcarchive/Products/Applications/LiveContainer.app"
+
+          test -d "$APP"
+
+          rm -rf Payload zContainer.ipa
+          mkdir -p Payload
+
+          ditto "$APP" Payload/LiveContainer.app
+
+          zip -qry zContainer.ipa Payload
+
+          test -s zContainer.ipa
+          unzip -tq zContainer.ipa
+
+          ls -lh zContainer.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: zContainer
+          path: zContainer.ipa
+          if-no-files-found: error
+
+      - name: Show compiler errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            grep -nE 'error:|fatal error:|ARCHIVE FAILED|BUILD FAILED' build.log | tail -100 || true
+          fi
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zContainer-Build-Logs
+          path: |
+            build.log
+            ${{ runner.temp }}/openssl-signature.txt
+          if-no-files-found: ignore
