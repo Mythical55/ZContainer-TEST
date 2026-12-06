@@ -1,4 +1,88 @@
-      - name: Fix OpenSSL framework paths
+name: Build zContainer IPA
+
+"on":
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build zContainer
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.2'
+
+      - name: Extract source
+        run: |
+          set -euo pipefail
+          unzip -tq LiveContainer-zcontainer.zip
+          unzip -oq LiveContainer-zcontainer.zip
+          test -f LiveContainer-zcontainer/LiveContainer.xcodeproj/project.pbxproj
+
+      - name: Install dependencies
+        working-directory: LiveContainer-zcontainer
+        run: |
+          set -euo pipefail
+
+          if [ ! -f litehook/src/litehook.c ]; then
+            rm -rf litehook
+            git clone --recursive https://github.com/LiveContainer/litehook.git litehook
+          fi
+
+          if [ ! -f fishhook/fishhook.c ]; then
+            rm -rf fishhook
+            git clone --recursive https://github.com/LiveContainer/fishhook.git fishhook
+          fi
+
+      - name: Download and verify OpenSSL
+        working-directory: LiveContainer-zcontainer
+        run: |
+          set -euo pipefail
+
+          VERSION=3.6.5000
+          SHA=f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea
+
+          rm -rf OpenSSL
+          mkdir -p OpenSSL/Frameworks
+
+          curl -fL --retry 3 \
+            "https://github.com/krzyzanowskim/OpenSSL/releases/download/${VERSION}/OpenSSL.xcframework.zip" \
+            -o "$RUNNER_TEMP/OpenSSL.zip"
+
+          echo "$SHA  $RUNNER_TEMP/OpenSSL.zip" | shasum -a 256 -c -
+
+          ditto -x -k "$RUNNER_TEMP/OpenSSL.zip" OpenSSL/Frameworks
+
+          FRAMEWORK=OpenSSL/Frameworks/OpenSSL.xcframework
+
+          test -f "$FRAMEWORK/Info.plist"
+
+          codesign --verify --deep --strict --verbose=2 "$FRAMEWORK"
+
+          codesign -dv --verbose=4 "$FRAMEWORK" 2>&1 | tee "$RUNNER_TEMP/openssl-signature.txt"
+
+          grep -Fx 'TeamIdentifier=C88F57F4TJ' "$RUNNER_TEMP/openssl-signature.txt"
+
+          grep -Fx 'Authority=Apple Distribution: Goodnotes Limited (C88F57F4TJ)' "$RUNNER_TEMP/openssl-signature.txt"
+
+          curl -fL --retry 3 \
+            "https://raw.githubusercontent.com/krzyzanowskim/OpenSSL/${VERSION}/LICENSE.txt" \
+            -o OpenSSL/LICENSE.txt
+
+          test -s OpenSSL/LICENSE.txt
+
+      - name: Fix Xcode project configuration
         working-directory: LiveContainer-zcontainer
         run: |
           set -euo pipefail
@@ -8,52 +92,106 @@
           import plistlib
           import re
 
-          root = Path.cwd()
-          xc = root / "OpenSSL/Frameworks/OpenSSL.xcframework"
+          p = Path('LiveContainer.xcodeproj/project.pbxproj')
+          s = p.read_text()
 
-          with open(xc / "Info.plist", "rb") as f:
-              info = plistlib.load(f)
+          old = 'AppleDeveloperProgram:67RAULRX93:Marcin Krzyzanowski'
+          new = 'AppleDeveloperProgram:C88F57F4TJ:Goodnotes Limited'
 
-          libraries = [
-              lib for lib in info["AvailableLibraries"]
-              if lib["SupportedPlatform"] == "ios"
-              and not lib.get("SupportedPlatformVariant")
-              and "arm64" in lib["SupportedArchitectures"]
+          s = s.replace(old, new)
+          assert s.count(new) == 1, 'Unexpected OpenSSL signature pin'
+
+          xc = Path('OpenSSL/Frameworks/OpenSSL.xcframework')
+          info = plistlib.loads((xc / 'Info.plist').read_bytes())
+
+          libs = [
+              x for x in info['AvailableLibraries']
+              if x['SupportedPlatform'] == 'ios'
+              and not x.get('SupportedPlatformVariant')
+              and 'arm64' in x['SupportedArchitectures']
           ]
 
-          if len(libraries) != 1:
-              raise SystemExit("Cannot identify iOS arm64 OpenSSL framework")
+          assert len(libs) == 1, 'Expected one iOS arm64 slice'
 
-          lib = libraries[0]
+          lib = libs[0]
+          fw = xc / lib['LibraryIdentifier'] / lib['LibraryPath']
 
-          framework = (
-              xc / lib["LibraryIdentifier"] / lib["LibraryPath"]
+          assert (fw / 'OpenSSL').is_file(), 'OpenSSL binary missing'
+
+          s = re.sub(
+              r'(?m)^\s*DEVELOPMENT_ASSET_PATHS = OpenSSL/Frameworks/iphoneos/OpenSSL\.framework;[ \t]*\n',
+              '',
+              s
           )
 
-          if not (framework / "OpenSSL").is_file():
-              raise SystemExit("OpenSSL binary missing")
-
-          new_path = framework.parent.relative_to(root).as_posix()
-
-          project = root / "LiveContainer.xcodeproj/project.pbxproj"
-          content = project.read_text()
-
-          content = re.sub(
-              r"(?m)^[ \t]*DEVELOPMENT_ASSET_PATHS = OpenSSL/Frameworks/iphoneos/OpenSSL\.framework;\n",
-              "",
-              content
+          s = s.replace(
+              'OpenSSL/Frameworks/iphoneos',
+              fw.parent.as_posix()
           )
 
-          content = content.replace(
-              "OpenSSL/Frameworks/iphoneos",
-              new_path
-          )
+          assert 'OpenSSL/Frameworks/iphoneos' not in s
 
-          project.write_text(content)
+          p.write_text(s)
 
-          print("OpenSSL framework:", framework)
-          print("Framework search path:", new_path)
-          print("OpenSSL project paths corrected")
+          print('OpenSSL project configuration corrected')
+          print('Framework location:', fw)
           PY
 
           plutil -lint LiveContainer.xcodeproj/project.pbxproj
+
+      - name: Build zContainer
+        working-directory: LiveContainer-zcontainer
+        run: |
+          set -euo pipefail
+
+          xcodebuild archive \
+            -project LiveContainer.xcodeproj \
+            -scheme LiveContainer \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/zContainer.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Create IPA
+        run: |
+          set -euo pipefail
+
+          APP="$RUNNER_TEMP/zContainer.xcarchive/Products/Applications/LiveContainer.app"
+
+          test -d "$APP"
+
+          mkdir -p Payload
+
+          ditto "$APP" Payload/LiveContainer.app
+
+          zip -qry zContainer.ipa Payload
+
+          test -s zContainer.ipa
+          unzip -tq zContainer.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: zContainer
+          path: zContainer.ipa
+          if-no-files-found: error
+
+      - name: Show compiler errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            grep -nE 'error:|fatal error:|ARCHIVE FAILED|BUILD FAILED' build.log | tail -100 || true
+          fi
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zContainer-Build-Logs
+          path: |
+            build.log
+            ${{ runner.temp }}/openssl-signature.txt
+          if-no-files-found: ignore
