@@ -1,108 +1,92 @@
-name: Build NOXERRA IPA
+name: Build zContainer IPA
 
 on:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: macOS build runner
-        type: choice
-        required: true
-        default: macos-26-intel
-        options:
-          - macos-26-intel
-          - macos-26
-          - macos-15-intel
-          - macos-15
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner }}
+    name: Build zContainer
+    runs-on: macos-latest
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
         with:
-          persist-credentials: false
+          xcode-version: '26.2'
 
       - name: Extract source
-        shell: bash
         run: |
-          set -euo pipefail
+          unzip -tq LiveContainer-zcontainer.zip
+          unzip -oq LiveContainer-zcontainer.zip
+          test -f LiveContainer-zcontainer/LiveContainer.xcodeproj/project.pbxproj
 
-          source="NOXERRA-V15-Obsidian-Decoherence.zip"
-          audio="Decoherence-Audio.zip"
-
-          for archive in "$source" "$audio"; do
-            test -f "$archive" || { echo "Missing archive: $archive"; exit 1; }
-            unzip -tq "$archive"
-          done
-
-          src="$RUNNER_TEMP/noxerra-src"
-          mkdir -p "$src"
-
-          unzip -q "$source" -d "$src"
-          unzip -q "$audio" -d "$src"
-
-          test -s "$src/Erosion-CN-1.0.6/Erosion/Assets.xcassets/NoxAmbientDecoherence.dataset/Decoherence.m4a"
-
-          project="$(find "$src" -type f -path '*/Erosion.xcodeproj/project.pbxproj' -print -quit)"
-
-          test -n "$project" || { echo 'Xcode project missing'; exit 1; }
-
-          echo "APPDIR=$(dirname "$(dirname "$project")")" >> "$GITHUB_ENV"
-
-      - name: Show Xcode version
+      - name: Install dependencies
+        working-directory: LiveContainer-zcontainer
         run: |
-          xcodebuild -version
-          xcodebuild -showsdks
+          if [ ! -f litehook/src/litehook.c ]; then
+            rm -rf litehook
+            git clone --recursive https://github.com/LiveContainer/litehook.git litehook
+          fi
 
-      - name: Build NOXERRA
-        shell: bash
+          if [ ! -d OpenSSL/Frameworks/OpenSSL.xcframework ]; then
+            rm -rf OpenSSL
+            git clone --recursive https://github.com/krzyzanowskim/OpenSSL.git OpenSSL
+          fi
+
+          if [ ! -d fishhook ]; then
+            git clone https://github.com/LiveContainer/fishhook.git fishhook
+          fi
+
+      - name: Build zContainer
+        working-directory: LiveContainer-zcontainer
         run: |
-          set -euo pipefail
+          set -o pipefail
 
-          xcodebuild \
-            -project "$APPDIR/Erosion.xcodeproj" \
-            -scheme Erosion \
+          xcodebuild archive \
+            -project LiveContainer.xcodeproj \
+            -scheme LiveContainer \
             -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            CODE_SIGNING_ALLOWED=NO \
+            -archivePath "$RUNNER_TEMP/zContainer.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY='' \
-            build 2>&1 | tee "$GITHUB_WORKSPACE/NOXERRA-build.log"
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-      - name: Package IPA
-        shell: bash
+      - name: Create IPA
         run: |
-          set -euo pipefail
+          mkdir -p Payload
 
-          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Erosion.app"
+          cp -R "$RUNNER_TEMP/zContainer.xcarchive/Products/Applications/LiveContainer.app" Payload/
 
-          test -d "$app" || { echo 'Built application not found'; exit 1; }
+          zip -qry zContainer.ipa Payload
 
-          package="$RUNNER_TEMP/NOXERRA-package"
-          mkdir -p "$package/Payload"
-
-          ditto "$app" "$package/Payload/Erosion.app"
-
-          cd "$package"
-          zip -qry "$GITHUB_WORKSPACE/NOXERRA-V15-Obsidian.ipa" Payload
+          test -s zContainer.ipa
+          unzip -tq zContainer.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: NOXERRA-V15-Obsidian
-          path: NOXERRA-V15-Obsidian.ipa
+          name: zContainer-AppLibrary-Widgets
+          path: zContainer.ipa
           if-no-files-found: error
 
-      - name: Upload build log
+      - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: NOXERRA-Build-Logs
-          path: NOXERRA-build.log
+          name: zContainer-Build-Logs
+          path: build.log
           if-no-files-found: ignore
