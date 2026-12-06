@@ -33,19 +33,48 @@ jobs:
       - name: Install dependencies
         working-directory: LiveContainer-zcontainer
         run: |
+          set -euo pipefail
+
           if [ ! -f litehook/src/litehook.c ]; then
             rm -rf litehook
             git clone --recursive https://github.com/LiveContainer/litehook.git litehook
           fi
 
-          if [ ! -d OpenSSL/Frameworks/OpenSSL.xcframework ]; then
-            rm -rf OpenSSL
-            git clone --recursive https://github.com/krzyzanowskim/OpenSSL.git OpenSSL
+          if [ ! -f fishhook/fishhook.c ]; then
+            rm -rf fishhook
+            git clone --recursive https://github.com/LiveContainer/fishhook.git fishhook
           fi
 
-          if [ ! -d fishhook ]; then
-            git clone https://github.com/LiveContainer/fishhook.git fishhook
-          fi
+      - name: Download and verify OpenSSL
+        working-directory: LiveContainer-zcontainer
+        run: |
+          set -euo pipefail
+
+          VERSION="3.6.5000"
+          SHA="f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea"
+
+          rm -rf OpenSSL
+          mkdir -p OpenSSL/Frameworks
+
+          curl --fail --location --retry 3 \
+            "https://github.com/krzyzanowskim/OpenSSL/releases/download/${VERSION}/OpenSSL.xcframework.zip" \
+            -o "$RUNNER_TEMP/OpenSSL.zip"
+
+          echo "$SHA  $RUNNER_TEMP/OpenSSL.zip" | shasum -a 256 -c -
+
+          ditto -x -k \
+            "$RUNNER_TEMP/OpenSSL.zip" \
+            OpenSSL/Frameworks
+
+          FRAMEWORK="OpenSSL/Frameworks/OpenSSL.xcframework"
+
+          test -f "$FRAMEWORK/Info.plist"
+
+          codesign --verify --deep --strict --verbose=2 "$FRAMEWORK"
+
+          codesign -dv --verbose=4 "$FRAMEWORK" 2>&1 | tee "$RUNNER_TEMP/openssl-signature.txt"
+
+          grep -Fx "TeamIdentifier=67RAULRX93" "$RUNNER_TEMP/openssl-signature.txt"
 
       - name: Build zContainer
         working-directory: LiveContainer-zcontainer
@@ -65,9 +94,15 @@ jobs:
 
       - name: Create IPA
         run: |
+          set -euo pipefail
+
           mkdir -p Payload
 
-          cp -R "$RUNNER_TEMP/zContainer.xcarchive/Products/Applications/LiveContainer.app" Payload/
+          APP="$RUNNER_TEMP/zContainer.xcarchive/Products/Applications/LiveContainer.app"
+
+          test -d "$APP"
+
+          ditto "$APP" Payload/LiveContainer.app
 
           zip -qry zContainer.ipa Payload
 
@@ -85,7 +120,7 @@ jobs:
         if: failure()
         run: |
           if [ -f build.log ]; then
-            grep -nE 'error:|fatal error:|BUILD FAILED|ARCHIVE FAILED' build.log | tail -100 || true
+            grep -nE 'error:|fatal error:|ARCHIVE FAILED|BUILD FAILED' build.log | tail -100 || true
           fi
 
       - name: Upload build logs
